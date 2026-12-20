@@ -1,9 +1,12 @@
 use dioxus::prelude::*;
+use engine::scan_error_log_path;
 
 use crate::actions::{start_scan, stop_scan};
 use crate::components::{NoticeBanner, PageHeader, Safety};
-use crate::state::{AppState, Screen};
-use crate::util::{file_name, format_bytes, format_count, pretty, reveal, space_category_style};
+use crate::state::{AppState, Notice, Screen};
+use crate::util::{
+    copy_to_clipboard, file_name, format_bytes, format_count, pretty, reveal, space_category_style,
+};
 
 #[component]
 pub fn ProtectionScreen(mut state: Signal<AppState>) -> Element {
@@ -17,9 +20,19 @@ pub fn ProtectionScreen(mut state: Signal<AppState>) -> Element {
     let scanned = state.read().scanned;
     let detection_count = state.read().detection_count;
     let errors = state.read().errors;
+    let scan_errors = state.read().scan_errors.clone();
+    let scan_errors_show = state.read().scan_errors_show;
     let last_path = state.read().last_path.clone();
     let scan_ran = state.read().scan_ran;
     let total_bytes = detections.iter().map(|d| d.size).sum::<u64>();
+    let log_path = scan_error_log_path(&home);
+    let log_path_for_reveal = log_path.clone();
+    let log_path_for_copy = log_path.clone();
+    let root_for_copy = root.clone();
+    let query_for_copy = filename_query.clone();
+    let watch_for_copy = watch.clone();
+    let exclude_for_copy = exclude_dirs.clone();
+    let errors_for_copy = scan_errors.clone();
 
     rsx! {
         PageHeader {
@@ -51,12 +64,17 @@ pub fn ProtectionScreen(mut state: Signal<AppState>) -> Element {
                     }
                 }
                 div {
-                    div { class: "task-title", style: "margin-bottom: 6px;", "Filename (fuzzy / pattern)" }
+                    div { class: "task-title", style: "margin-bottom: 6px;",
+                        "Targeted filename(s) "
+                        span { style: "color: #ef4444;", "*" }
+                        span { style: "font-weight: 400; font-size: 11px; color: var(--ink-mute);", " (required, comma-separated)" }
+                    }
                     input {
                         class: "field",
                         value: "{filename_query}",
                         disabled: busy,
-                        placeholder: "e.g. sable, setup, log",
+                        required: true,
+                        placeholder: "e.g. sable, setup, log (required)",
                         oninput: move |e| state.write().filename_query = e.value(),
                     }
                 }
@@ -92,7 +110,15 @@ pub fn ProtectionScreen(mut state: Signal<AppState>) -> Element {
                         span { strong { "{format_count(scanned)}" } " checked" }
                         span { strong { "{format_count(detection_count)}" } " matches" }
                         if errors > 0 {
-                            span { style: "color: #ef4444;", strong { "{format_count(errors)}" } " errors" }
+                            span {
+                                style: "color: #ef4444; cursor: pointer; text-decoration: underline;",
+                                onclick: move |_| {
+                                    let next = !state.read().scan_errors_show;
+                                    state.write().scan_errors_show = next;
+                                },
+                                strong { "{format_count(errors)}" }
+                                " errors"
+                            }
                         }
                     }
                     if busy {
@@ -107,6 +133,70 @@ pub fn ProtectionScreen(mut state: Signal<AppState>) -> Element {
                 if busy && !last_path.is_empty() {
                     p { class: "row-sub", style: "margin-top: 8px; font-family: monospace;",
                         "Scanning: {last_path}"
+                    }
+                }
+                if errors > 0 || !scan_errors.is_empty() {
+                    div {
+                        style: "margin-top: 12px; padding: 10px 12px; border-radius: 8px; border: 1px solid rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.06);",
+                        div {
+                            style: "display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center;",
+                            span { style: "font-size: 12px; color: #ef4444;",
+                                strong { "{format_count(errors)} error(s)" }
+                                " logged (scan continued past unreadable paths)"
+                            }
+                            div { style: "display: flex; gap: 6px; align-items: center;",
+                                button {
+                                    class: "btn btn-ghost",
+                                    style: "min-height: 26px; padding: 0 8px; font-size: 11px;",
+                                    onclick: move |_| {
+                                        let next = !state.read().scan_errors_show;
+                                        state.write().scan_errors_show = next;
+                                    },
+                                    if scan_errors_show { "Hide" } else { "Details" }
+                                }
+                                button {
+                                    class: "btn btn-ghost",
+                                    style: "min-height: 26px; padding: 0 8px; font-size: 11px;",
+                                    onclick: move |_| {
+                                        let mut report = format!(
+                                            "Sable v{} — File Finder Error Report\nFolder: {root_for_copy}\nFilenames: {query_for_copy}\nExtensions: {watch_for_copy}\nExcluded: {exclude_for_copy}\nChecked: {scanned}\nMatches: {detection_count}\nErrors: {errors}\nLog file: {}\n\nRecent errors:\n",
+                                            env!("CARGO_PKG_VERSION"),
+                                            log_path_for_copy.display()
+                                        );
+                                        for line in &errors_for_copy {
+                                            report.push_str(line);
+                                            report.push('\n');
+                                        }
+                                        copy_to_clipboard(&report);
+                                        state.write().notice = Some(Notice {
+                                            ok: true,
+                                            text: "Copied File Finder error report to clipboard.".into(),
+                                            refresh: None,
+                                        });
+                                    },
+                                    "Copy Report"
+                                }
+                                button {
+                                    class: "btn btn-ghost",
+                                    style: "min-height: 26px; padding: 0 8px; font-size: 11px;",
+                                    onclick: move |_| reveal(&log_path_for_reveal),
+                                    "Reveal Log"
+                                }
+                            }
+                        }
+                        if scan_errors_show && !scan_errors.is_empty() {
+                            div {
+                                style: "margin-top: 8px; max-height: 180px; overflow-y: auto; font-family: monospace; font-size: 11px; line-height: 1.5; color: var(--ink-mute); white-space: pre-wrap; word-break: break-all;",
+                                for err_line in scan_errors.iter().rev() {
+                                    div { "{err_line}" }
+                                }
+                            }
+                            if errors as usize > scan_errors.len() {
+                                p { class: "row-sub", style: "margin-top: 6px; font-size: 11px;",
+                                    "Showing latest {scan_errors.len()} of {format_count(errors)} errors. Full log saved at {pretty(&home, &log_path)}."
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -133,7 +223,7 @@ pub fn ProtectionScreen(mut state: Signal<AppState>) -> Element {
                 } else {
                     div { class: "empty",
                         h3 { "Ready to scan" }
-                        p { "Choose a folder and optional name, extensions, and exclusions, then press Scan." }
+                        p { "Choose a folder and enter one or more targeted filenames, then press Scan." }
                     }
                 }
             }

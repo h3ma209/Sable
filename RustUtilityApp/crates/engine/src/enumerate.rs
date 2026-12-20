@@ -98,3 +98,84 @@ pub async fn walk(
     }
     Ok(())
 }
+
+/// Resilient depth-first walk that reports I/O errors via `on_error` and continues
+/// traversing the remaining entries and directories. Only cancellation or a closed
+/// chunk channel aborts the walk.
+pub async fn walk_resilient<F>(
+    options: WalkOptions,
+    control: &ExecutionControl,
+    out: mpsc::Sender<Chunk>,
+    mut on_error: F,
+) -> Result<(), ScanError>
+where
+    F: FnMut(ScanError),
+{
+    let mut stack = vec![options.root.clone()];
+    let mut buf = Vec::with_capacity(options.chunk_size);
+    let mut sent_any = false;
+
+    while let Some(dir) = stack.pop() {
+        control.checkpoint().await?;
+        let mut entries = match fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(source) => {
+                on_error(ScanError::io(&dir, source));
+                continue;
+            }
+        };
+        loop {
+            control.checkpoint().await?;
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(source) => {
+                    on_error(ScanError::io(&dir, source));
+                    break;
+                }
+            };
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path).await {
+                Ok(meta) => meta,
+                Err(source) => {
+                    on_error(ScanError::io(&path, source));
+                    continue;
+                }
+            };
+            let symlink = meta.file_type().is_symlink();
+            if meta.is_dir() && (!symlink || options.follow_symlinks) {
+                if !(options.skip_dir)(&path) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            buf.push(path);
+            if buf.len() >= options.chunk_size {
+                sent_any = true;
+                out.send(Chunk {
+                    paths: std::mem::take(&mut buf),
+                    finale: false,
+                })
+                .await
+                .map_err(|_| ScanError::Message("chunk channel closed".into()))?;
+            }
+        }
+    }
+
+    if !buf.is_empty() || !sent_any {
+        out.send(Chunk {
+            paths: buf,
+            finale: true,
+        })
+        .await
+        .map_err(|_| ScanError::Message("chunk channel closed".into()))?;
+    } else {
+        out.send(Chunk {
+            paths: Vec::new(),
+            finale: true,
+        })
+        .await
+        .map_err(|_| ScanError::Message("chunk channel closed".into()))?;
+    }
+    Ok(())
+}

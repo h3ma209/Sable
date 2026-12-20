@@ -1,11 +1,12 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::control::ExecutionControl;
-use crate::detect::{file_meta, Detector};
+use crate::detect::Detector;
 use crate::enumerate::{self, WalkOptions};
 use crate::error::ScanError;
 use crate::event::ScanEvent;
@@ -41,9 +42,12 @@ pub async fn run_scan(
     let mut scanned = 0u64;
     let mut detections = 0u64;
     let mut errors = 0u64;
+    let walk_errors = Arc::new(AtomicU64::new(0));
 
     let (chunk_tx, mut chunk_rx) = mpsc::channel(4);
     let walk_control = Arc::clone(&control);
+    let walk_events = events.clone();
+    let walk_error_count = Arc::clone(&walk_errors);
     let exclude_dirs = config.exclude_dirs.clone();
     let walk_opts = WalkOptions {
         follow_symlinks: config.follow_symlinks,
@@ -60,7 +64,17 @@ pub async fn run_scan(
         }),
         ..WalkOptions::new(config.root.clone(), config.chunk_size)
     };
-    let walk = tokio::spawn(async move { enumerate::walk(walk_opts, &walk_control, chunk_tx).await });
+    let walk = tokio::spawn(async move {
+        enumerate::walk_resilient(walk_opts, &walk_control, chunk_tx, |err| {
+            walk_error_count.fetch_add(1, Ordering::Relaxed);
+            let (path, message) = match err {
+                ScanError::Io { path, source } => (path, source.to_string()),
+                other => (PathBuf::new(), other.to_string()),
+            };
+            let _ = walk_events.try_send(ScanEvent::Error { path, message });
+        })
+        .await
+    });
 
     let limit = config.check_concurrency.max(1);
     let semaphore = Arc::new(Semaphore::new(limit));
@@ -87,6 +101,7 @@ pub async fn run_scan(
                     .await;
                 joins.abort_all();
                 let _ = walk.await;
+                errors += walk_errors.load(Ordering::Relaxed);
                 let _ = events
                     .send(ScanEvent::Finished {
                         scanned,
@@ -123,6 +138,7 @@ pub async fn run_scan(
                     if canceled {
                         joins.abort_all();
                         let _ = walk.await;
+                        errors += walk_errors.load(Ordering::Relaxed);
                         let _ = events
                             .send(ScanEvent::Finished {
                                 scanned,
@@ -149,15 +165,29 @@ pub async fn run_scan(
         }
     }
 
-    if let Ok(Err(err)) = walk.await {
-        errors += 1;
-        let _ = events
-            .send(ScanEvent::Error {
-                path: config.root,
-                message: err.to_string(),
-            })
-            .await;
+    match walk.await {
+        Ok(Err(ScanError::Canceled)) => {}
+        Ok(Err(err)) => {
+            errors += 1;
+            let _ = events
+                .send(ScanEvent::Error {
+                    path: config.root,
+                    message: err.to_string(),
+                })
+                .await;
+        }
+        Err(join_err) => {
+            errors += 1;
+            let _ = events
+                .send(ScanEvent::Error {
+                    path: config.root,
+                    message: format!("walk task failed: {join_err}"),
+                })
+                .await;
+        }
+        Ok(Ok(())) => {}
     }
+    errors += walk_errors.load(Ordering::Relaxed);
 
     let _ = events
         .send(ScanEvent::Finished {
@@ -195,11 +225,6 @@ async fn check_one(
             canceled: true,
         };
     }
-    let _ = events
-        .send(ScanEvent::Progress {
-            path: path.clone(),
-        })
-        .await;
     match detector.check(&path).await {
         Ok(Some(hit)) => {
             let _ = events.send(ScanEvent::Detection(hit)).await;
@@ -211,12 +236,11 @@ async fn check_one(
             }
         }
         Ok(None) => {
-            let (size, extension) = file_meta(&path).await.unwrap_or((0, String::new()));
             let _ = events
                 .send(ScanEvent::Checked {
                     path,
-                    size,
-                    extension,
+                    size: 0,
+                    extension: String::new(),
                 })
                 .await;
             Outcome {

@@ -14,6 +14,7 @@ mod detect;
 mod duplicates;
 mod enumerate;
 mod error;
+mod error_log;
 mod event;
 mod hash;
 mod performance;
@@ -36,8 +37,9 @@ pub use cloud::{local_cloud_folders, CloudFolder};
 pub use clutter::{large_downloads, LargeFile};
 pub use control::ExecutionControl;
 pub use detect::{Detector, ExtensionWatchDetector, MetadataDetector};
-pub use enumerate::{walk, Chunk, WalkOptions};
+pub use enumerate::{walk, walk_resilient, Chunk, WalkOptions};
 pub use error::ScanError;
+pub use error_log::{append_scan_error_log, scan_error_log_path};
 pub use event::{Detection, ScanEvent};
 pub use performance::{
     flush_dns_cache, group_processes, inspect_process_details, launch_agents, machine_sample,
@@ -222,5 +224,56 @@ mod tests {
         std::fs::write(dir.join("nested/b.txt"), b"xy").unwrap();
         assert_eq!(directory_size(&dir), 6);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn walk_resilient_continues_past_unreadable_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rust_utility_resilient_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocked = dir.join("blocked");
+        let good = dir.join("good");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(good.join("keep.txt"), b"ok").unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let control = ExecutionControl::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut errs = Vec::new();
+        walk_resilient(WalkOptions::new(&dir, 4), &control, tx, |e| errs.push(e))
+            .await
+            .unwrap();
+
+        let mut files = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            files.extend(chunk.paths);
+        }
+
+        // Restore permissions before cleanup.
+        let _ = std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(files.iter().any(|p| p.ends_with("keep.txt")));
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(errs.len(), 1);
+        }
+    }
+
+    #[test]
+    fn append_scan_error_log_writes_lines() {
+        let home = std::env::temp_dir().join(format!("rust_utility_errlog_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let path = append_scan_error_log(
+            &home,
+            &["/some/path — permission denied".to_string()],
+        )
+        .unwrap();
+        assert_eq!(path, scan_error_log_path(&home));
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("/some/path — permission denied"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

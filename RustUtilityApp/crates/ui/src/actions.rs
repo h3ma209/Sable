@@ -4,16 +4,16 @@ use std::sync::Arc;
 
 use dioxus::prelude::*;
 use engine::{
-    dev_junk_roots, find_duplicates, flush_dns_cache, folder_access, inspect_process_details,
-    junk_roots, large_downloads, launch_agents, list_local_snapshots, local_cloud_folders,
-    machine_sample, move_download_to_trash, move_root_to_trash, prepare_and_scan,
-    reindex_spotlight, remember_ignore, renice_process, resolve_duplicate_scan_root, run_care,
-    run_scan, scan_space_volume_with_options, signal_process, signal_process_group,
-    space_entry_size_only,
-    space_report_at, spotlight_status, survey_leftovers, trash_selected,
-    trash_threat as engine_trash_threat, volume_contains, computer_root, AccessStatus,
-    ExecutionControl, MonitorAnalytics, ProcessSignal, TelemetryStore,
-    ExtensionWatchDetector, ScanConfig, ScanEvent, SpaceProgress, SpaceReport,
+    append_scan_error_log, dev_junk_roots, find_duplicates, flush_dns_cache, folder_access,
+    inspect_process_details, junk_roots, large_downloads, launch_agents, list_local_snapshots,
+    local_cloud_folders, machine_sample, move_download_to_trash, move_root_to_trash,
+    prepare_and_scan, reindex_spotlight, remember_ignore, renice_process,
+    resolve_duplicate_scan_root, run_care, run_scan, scan_space_volume_with_options,
+    signal_process, signal_process_group, space_entry_size_only, space_report_at,
+    spotlight_status, survey_leftovers, trash_selected, trash_threat as engine_trash_threat,
+    volume_contains, computer_root, AccessStatus, ExecutionControl, MonitorAnalytics,
+    ProcessSignal, TelemetryStore, ExtensionWatchDetector, ScanConfig, ScanEvent, SpaceProgress,
+    SpaceReport,
 };
 use tokio::sync::mpsc;
 
@@ -1275,32 +1275,69 @@ pub fn space_forward(mut state: Signal<AppState>) {
     start_space(state, false);
 }
 
+const MAX_DISPLAY_SCAN_ERRORS: usize = 200;
+const SCAN_ERROR_FLUSH_BATCH: usize = 100;
+
 pub fn start_scan(mut state: Signal<AppState>) {
     if state.read().busy {
         return;
     }
+    let root_raw = state.read().root.trim().to_string();
+    let watch = state.read().watch.clone();
+    let filename_query = state.read().filename_query.clone();
+    let exclude_dirs = state.read().exclude_dirs.clone();
+    let home = state.read().home.clone();
+
+    let names: Vec<String> = filename_query
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        state.write().notice = Some(Notice {
+            ok: false,
+            text: "Enter at least one targeted filename (comma-separated) before scanning.".into(),
+            refresh: None,
+        });
+        return;
+    }
+
+    let root_path = PathBuf::from(&root_raw);
+    if root_raw.is_empty() || !root_path.is_dir() {
+        state.write().notice = Some(Notice {
+            ok: false,
+            text: format!(
+                "Choose an existing folder to scan: {}",
+                if root_raw.is_empty() {
+                    "(empty)"
+                } else {
+                    &root_raw
+                }
+            ),
+            refresh: None,
+        });
+        return;
+    }
+
     {
         let mut s = state.write();
+        s.notice = None;
         s.detections.clear();
         s.scanned = 0;
         s.detection_count = 0;
         s.errors = 0;
+        s.scan_errors.clear();
+        s.scan_errors_show = false;
         s.scan_ran = true;
         s.last_path.clear();
     }
     let control = Arc::new(ExecutionControl::new());
-    let watch = state.read().watch.clone();
-    let filename_query = state.read().filename_query.clone();
-    let exclude_dirs = state.read().exclude_dirs.clone();
     let detector = Arc::new(ExtensionWatchDetector::with_names(
         watch
             .split(',')
             .map(|s| s.trim().trim_start_matches('.'))
             .filter(|s| !s.is_empty()),
-        filename_query
-            .split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty()),
+        names.iter().map(|s| s.as_str()),
     ));
     let config = ScanConfig {
         exclude_dirs: exclude_dirs
@@ -1308,7 +1345,7 @@ pub fn start_scan(mut state: Signal<AppState>) {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect(),
-        ..ScanConfig::new(state.read().root.trim())
+        ..ScanConfig::new(&root_path)
     };
     {
         let mut s = state.write();
@@ -1316,49 +1353,142 @@ pub fn start_scan(mut state: Signal<AppState>) {
         s.busy = true;
         s.status = "scanning";
     }
+    let log_header = format!(
+        "--- file-finder scan v{} root=\"{}\" names=\"{}\" ext=\"{}\" exclude=\"{}\" ---",
+        env!("CARGO_PKG_VERSION"),
+        root_raw,
+        filename_query.trim(),
+        watch.trim(),
+        exclude_dirs.trim()
+    );
     spawn(async move {
         let (inner_tx, mut inner_rx) = mpsc::channel(256);
         let control_task = Arc::clone(&control);
-        tokio::spawn(async move {
+        let scan_task = tokio::spawn(async move {
             run_scan(config, detector, control_task, inner_tx).await;
         });
+
+        let mut local_scanned = 0u64;
+        let mut local_detections = 0u64;
+        let mut local_errors = 0u64;
+        let mut local_last_path = String::new();
+        let mut last_ui_flush = std::time::Instant::now();
+        let mut header_written = false;
+        let mut pending_log_lines: Vec<String> = Vec::new();
+        let mut finished = false;
+
+        let flush_log = |home: &PathBuf, lines: &mut Vec<String>| {
+            if lines.is_empty() {
+                return;
+            }
+            let batch = std::mem::take(lines);
+            let h = home.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = append_scan_error_log(&h, &batch);
+            });
+        };
+
         while let Some(event) = inner_rx.recv().await {
             match event {
                 ScanEvent::Progress { path } => {
-                    state.write().last_path = path.display().to_string();
+                    local_last_path = path.display().to_string();
                 }
                 ScanEvent::Checked { path, .. } => {
-                    let mut s = state.write();
-                    s.scanned += 1;
-                    s.last_path = path.display().to_string();
+                    local_scanned += 1;
+                    local_last_path = path.display().to_string();
                 }
                 ScanEvent::Detection(hit) => {
+                    local_scanned += 1;
+                    local_detections += 1;
+                    local_last_path = hit.path.display().to_string();
                     let mut s = state.write();
-                    s.scanned += 1;
-                    s.detection_count += 1;
-                    s.last_path = hit.path.display().to_string();
+                    s.scanned = local_scanned;
+                    s.detection_count = local_detections;
+                    s.errors = local_errors;
+                    s.last_path = local_last_path.clone();
                     s.detections.push(hit);
+                    last_ui_flush = std::time::Instant::now();
+                    continue;
                 }
                 ScanEvent::Error { path, message } => {
+                    if message == "scan canceled" {
+                        continue;
+                    }
+                    local_errors += 1;
+                    let line = format!("{} — {message}", path.display());
+                    local_last_path = line.clone();
+                    if !header_written {
+                        pending_log_lines.push(log_header.clone());
+                        header_written = true;
+                    }
+                    pending_log_lines.push(line.clone());
+                    if pending_log_lines.len() >= SCAN_ERROR_FLUSH_BATCH {
+                        flush_log(&home, &mut pending_log_lines);
+                    }
                     let mut s = state.write();
-                    s.errors += 1;
-                    s.last_path = format!("{} ({message})", path.display());
+                    s.errors = local_errors;
+                    if s.scan_errors.len() >= MAX_DISPLAY_SCAN_ERRORS {
+                        s.scan_errors.remove(0);
+                    }
+                    s.scan_errors.push(line);
                 }
                 ScanEvent::Finished {
                     scanned,
                     detections,
                     errors,
                 } => {
+                    finished = true;
+                    let final_errors = errors.max(local_errors);
                     {
                         let mut s = state.write();
                         s.scanned = scanned;
                         s.detection_count = detections;
-                        s.errors = errors;
+                        s.errors = final_errors;
+                        s.last_path = local_last_path.clone();
                     }
+                    flush_log(&home, &mut pending_log_lines);
                     finish_and_pump(state);
                     break;
                 }
             }
+
+            if last_ui_flush.elapsed() >= std::time::Duration::from_millis(60) {
+                let mut s = state.write();
+                s.scanned = local_scanned;
+                s.detection_count = local_detections;
+                s.errors = local_errors;
+                s.last_path = local_last_path.clone();
+                last_ui_flush = std::time::Instant::now();
+            }
+        }
+
+        if !finished {
+            let reason = match scan_task.await {
+                Err(join_err) => format!("Scan task crashed: {join_err}"),
+                Ok(()) => "Scan ended unexpectedly before finishing.".to_string(),
+            };
+            local_errors += 1;
+            if !header_written {
+                pending_log_lines.push(log_header.clone());
+            }
+            pending_log_lines.push(reason.clone());
+            flush_log(&home, &mut pending_log_lines);
+            {
+                let mut s = state.write();
+                s.scanned = local_scanned;
+                s.detection_count = local_detections;
+                s.errors = local_errors;
+                if s.scan_errors.len() >= MAX_DISPLAY_SCAN_ERRORS {
+                    s.scan_errors.remove(0);
+                }
+                s.scan_errors.push(reason.clone());
+                s.notice = Some(Notice {
+                    ok: false,
+                    text: reason,
+                    refresh: None,
+                });
+            }
+            finish_and_pump(state);
         }
     });
 }
