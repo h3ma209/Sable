@@ -4,16 +4,17 @@ use std::sync::Arc;
 
 use dioxus::prelude::*;
 use engine::{
-    append_scan_error_log, dev_junk_roots, find_duplicates, flush_dns_cache, folder_access,
-    inspect_process_details, junk_roots, large_downloads, launch_agents, list_local_snapshots,
-    local_cloud_folders, machine_sample, move_download_to_trash, move_root_to_trash,
-    prepare_and_scan, reindex_spotlight, remember_ignore, renice_process,
-    resolve_duplicate_scan_root, run_care, run_scan, scan_space_volume_with_options,
-    signal_process, signal_process_group, space_entry_size_only, space_report_at,
-    spotlight_status, survey_leftovers, trash_selected, trash_threat as engine_trash_threat,
-    volume_contains, computer_root, AccessStatus, ExecutionControl, MonitorAnalytics,
-    ProcessSignal, TelemetryStore, ExtensionWatchDetector, ScanConfig, ScanEvent, SpaceProgress,
-    SpaceReport,
+    append_scan_error_log, dev_junk_roots_with_options, find_duplicates_with_options,
+    flush_dns_cache, folder_access, inspect_process_details, junk_roots_with_options,
+    large_downloads_with_options, launch_agents, list_local_snapshots,
+    local_cloud_folders_with_options, machine_sample, move_download_to_trash, move_root_to_trash,
+    move_user_path_to_trash, prepare_and_scan_with_options, reindex_spotlight, remember_ignore,
+    renice_process, resolve_duplicate_scan_root, run_care, run_scan,
+    scan_space_volume_with_config, signal_process, signal_process_group, space_entry_size_only,
+    space_report_at, spotlight_status, survey_leftovers, trash_duplicate_file, trash_selected,
+    trash_threat as engine_trash_threat, volume_contains, computer_root, AccessStatus,
+    ExecutionControl, MonitorAnalytics, ProcessSignal, TelemetryStore, ExtensionWatchDetector,
+    ScanConfig, ScanEvent, SpaceProgress, SpaceReport, SpaceScanOptions,
 };
 use tokio::sync::mpsc;
 
@@ -190,11 +191,16 @@ pub fn start_junk(mut state: Signal<AppState>) {
         return;
     }
     let home = state.read().home.clone();
+    let unlimited = state.read().unlimited_resources;
+    state.write().cleanup_selected.clear();
     arm(&mut state.write());
     state.write().status = "scanning";
     spawn(async move {
         let (general, dev) = tokio::task::spawn_blocking(move || {
-            (junk_roots(&home), dev_junk_roots(&home))
+            (
+                junk_roots_with_options(&home, unlimited),
+                dev_junk_roots_with_options(&home, unlimited),
+            )
         })
         .await
         .unwrap_or_default();
@@ -209,10 +215,12 @@ pub fn start_duplicates(mut state: Signal<AppState>) {
         return;
     }
     let root = resolve_duplicate_scan_root(&state.read().duplicates_root);
+    let unlimited = state.read().unlimited_resources;
+    state.write().duplicates_selected.clear();
     arm(&mut state.write());
     state.write().status = "scanning";
     spawn(async move {
-        let report = tokio::task::spawn_blocking(move || find_duplicates(&root))
+        let report = tokio::task::spawn_blocking(move || find_duplicates_with_options(&root, unlimited))
             .await
             .unwrap_or_default();
         state.write().duplicates = Some(report);
@@ -243,15 +251,22 @@ pub fn trash(mut state: Signal<AppState>, path: PathBuf) {
     arm(&mut state.write());
     state.write().status = "cleaning";
     spawn(async move {
-        let notice = match move_root_to_trash(&home, &path) {
-            Ok(()) => Notice {
-                ok: true,
-                text: format!(
-                    "Moved \"{}\" to the Trash. Open the Trash to put it back.",
-                    file_name(&path)
-                ),
-                refresh: Some(Screen::Cleanup),
-            },
+        let p = path.clone();
+        let res = tokio::task::spawn_blocking(move || move_root_to_trash(&home, &p))
+            .await
+            .unwrap_or_else(|e| Err(format!("Task error: {e}")));
+        let notice = match res {
+            Ok(()) => {
+                state.write().cleanup_selected.remove(&path);
+                Notice {
+                    ok: true,
+                    text: format!(
+                        "Moved \"{}\" to the Trash. Open the Trash to put it back.",
+                        file_name(&path)
+                    ),
+                    refresh: Some(Screen::Cleanup),
+                }
+            }
             Err(err) => Notice {
                 ok: false,
                 text: err,
@@ -270,15 +285,21 @@ pub fn trash_roots(mut state: Signal<AppState>, paths: Vec<PathBuf>) {
     arm(&mut state.write());
     state.write().status = "cleaning";
     spawn(async move {
-        let mut count = 0;
-        let mut last_err = None;
-        for path in paths {
-            match move_root_to_trash(&home, &path) {
-                Ok(()) => count += 1,
-                Err(e) => last_err = Some(e),
+        let (count, last_err) = tokio::task::spawn_blocking(move || {
+            let mut count = 0;
+            let mut last_err = None;
+            for path in paths {
+                match move_root_to_trash(&home, &path) {
+                    Ok(()) => count += 1,
+                    Err(e) => last_err = Some(e),
+                }
             }
-        }
+            (count, last_err)
+        })
+        .await
+        .unwrap_or_else(|e| (0, Some(format!("Task error: {e}"))));
         let notice = if count > 0 {
+            state.write().cleanup_selected.clear();
             Notice {
                 ok: true,
                 text: format!("Moved {count} folders to the Trash. Open Trash to put them back."),
@@ -332,12 +353,16 @@ pub fn start_clutter(mut state: Signal<AppState>) {
         return;
     }
     let home = state.read().home.clone();
+    let unlimited = state.read().unlimited_resources;
+    state.write().clutter_selected.clear();
     arm(&mut state.write());
     state.write().status = "scanning";
     spawn(async move {
-        let files = tokio::task::spawn_blocking(move || large_downloads(&home, 50 * 1024 * 1024))
-            .await
-            .unwrap_or_default();
+        let files = tokio::task::spawn_blocking(move || {
+            large_downloads_with_options(&home, 50 * 1024 * 1024, unlimited)
+        })
+        .await
+        .unwrap_or_default();
         state.write().clutter = files;
         finish_and_pump(state);
     });
@@ -351,15 +376,24 @@ pub fn trash_download(mut state: Signal<AppState>, path: PathBuf) {
     arm(&mut state.write());
     state.write().status = "cleaning";
     spawn(async move {
-        let notice = match move_download_to_trash(&home, &path) {
-            Ok(()) => Notice {
-                ok: true,
-                text: format!(
-                    "Moved \"{}\" to the Trash. Open the Trash to put it back.",
-                    file_name(&path)
-                ),
-                refresh: Some(Screen::Clutter),
-            },
+        let p = path.clone();
+        let res = tokio::task::spawn_blocking(move || move_download_to_trash(&home, &p))
+            .await
+            .unwrap_or_else(|e| Err(format!("Task error: {e}")));
+        let notice = match res {
+            Ok(()) => {
+                let mut s = state.write();
+                s.clutter.retain(|f| f.path != path);
+                s.clutter_selected.remove(&path);
+                Notice {
+                    ok: true,
+                    text: format!(
+                        "Moved \"{}\" to the Trash. Open the Trash to put it back.",
+                        file_name(&path)
+                    ),
+                    refresh: None,
+                }
+            }
             Err(err) => Notice {
                 ok: false,
                 text: err,
@@ -370,17 +404,206 @@ pub fn trash_download(mut state: Signal<AppState>, path: PathBuf) {
     });
 }
 
+pub fn trash_downloads(mut state: Signal<AppState>, paths: Vec<PathBuf>) {
+    if state.read().busy || paths.is_empty() {
+        return;
+    }
+    let home = state.read().home.clone();
+    arm(&mut state.write());
+    state.write().status = "cleaning";
+    spawn(async move {
+        let (removed, last_err) = tokio::task::spawn_blocking(move || {
+            let mut removed = Vec::new();
+            let mut last_err = None;
+            for path in paths {
+                match move_download_to_trash(&home, &path) {
+                    Ok(()) => removed.push(path),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            (removed, last_err)
+        })
+        .await
+        .unwrap_or_else(|e| (Vec::new(), Some(format!("Task error: {e}"))));
+        let count = removed.len();
+        let notice = if count > 0 {
+            let mut s = state.write();
+            s.clutter.retain(|f| !removed.contains(&f.path));
+            for p in &removed {
+                s.clutter_selected.remove(p);
+            }
+            Notice {
+                ok: true,
+                text: format!("Moved {count} download(s) to the Trash."),
+                refresh: None,
+            }
+        } else {
+            Notice {
+                ok: false,
+                text: last_err.unwrap_or_else(|| "Failed to move downloads to Trash.".into()),
+                refresh: None,
+            }
+        };
+        apply_notice(state, notice);
+    });
+}
+
+pub fn trash_duplicates(mut state: Signal<AppState>, paths: Vec<PathBuf>) {
+    if state.read().busy || paths.is_empty() {
+        return;
+    }
+    arm(&mut state.write());
+    state.write().status = "cleaning";
+    spawn(async move {
+        let (removed, last_err) = tokio::task::spawn_blocking(move || {
+            let mut removed = Vec::new();
+            let mut last_err = None;
+            for path in paths {
+                match trash_duplicate_file(&path) {
+                    Ok(()) => removed.push(path),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            (removed, last_err)
+        })
+        .await
+        .unwrap_or_else(|e| (Vec::new(), Some(format!("Task error: {e}"))));
+        let count = removed.len();
+        let notice = if count > 0 {
+            let mut s = state.write();
+            if let Some(ref mut report) = s.duplicates {
+                for group in &mut report.groups {
+                    group.paths.retain(|p| !removed.contains(p));
+                }
+                report.groups.retain(|g| g.paths.len() > 1);
+                report.wasted_bytes = report.groups.iter().fold(0u64, |acc, g| {
+                    let copies = g.paths.len().saturating_sub(1) as u64;
+                    acc.saturating_add(g.bytes.saturating_mul(copies))
+                });
+            }
+            for p in &removed {
+                s.duplicates_selected.remove(p);
+            }
+            Notice {
+                ok: true,
+                text: format!("Moved {count} duplicate file(s) to the Trash."),
+                refresh: None,
+            }
+        } else {
+            Notice {
+                ok: false,
+                text: last_err.unwrap_or_else(|| "Failed to move duplicates to Trash.".into()),
+                refresh: None,
+            }
+        };
+        apply_notice(state, notice);
+    });
+}
+
+pub fn trash_detections(mut state: Signal<AppState>, paths: Vec<PathBuf>) {
+    if state.read().busy || paths.is_empty() {
+        return;
+    }
+    arm(&mut state.write());
+    state.write().status = "cleaning";
+    spawn(async move {
+        let (removed, last_err) = tokio::task::spawn_blocking(move || {
+            let mut removed = Vec::new();
+            let mut last_err = None;
+            for path in paths {
+                match move_user_path_to_trash(&path) {
+                    Ok(()) => removed.push(path),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            (removed, last_err)
+        })
+        .await
+        .unwrap_or_else(|e| (Vec::new(), Some(format!("Task error: {e}"))));
+        let count = removed.len();
+        let notice = if count > 0 {
+            let mut s = state.write();
+            s.detections.retain(|d| !removed.contains(&d.path));
+            s.detection_count = s.detections.len() as u64;
+            for p in &removed {
+                s.protection_selected.remove(p);
+            }
+            Notice {
+                ok: true,
+                text: format!("Moved {count} file(s) to the Trash."),
+                refresh: None,
+            }
+        } else {
+            Notice {
+                ok: false,
+                text: last_err.unwrap_or_else(|| "Failed to move files to Trash.".into()),
+                refresh: None,
+            }
+        };
+        apply_notice(state, notice);
+    });
+}
+
+pub fn trash_threats(mut state: Signal<AppState>, paths: Vec<PathBuf>) {
+    if state.read().busy || paths.is_empty() {
+        return;
+    }
+    let home = state.read().home.clone();
+    arm(&mut state.write());
+    state.write().status = "cleaning";
+    spawn(async move {
+        let (removed, last_err) = tokio::task::spawn_blocking(move || {
+            let mut removed = Vec::new();
+            let mut last_err = None;
+            for path in paths {
+                match engine_trash_threat(&home, &path) {
+                    Ok(()) => removed.push(path),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            (removed, last_err)
+        })
+        .await
+        .unwrap_or_else(|e| (Vec::new(), Some(format!("Task error: {e}"))));
+        let count = removed.len();
+        let notice = if count > 0 {
+            let mut s = state.write();
+            if let Some(ref mut report) = s.threat {
+                report.hits.retain(|h| !removed.contains(&h.path));
+            }
+            for p in &removed {
+                s.threat_selected.remove(p);
+            }
+            Notice {
+                ok: true,
+                text: format!("Moved {count} threat file(s) to the Trash."),
+                refresh: None,
+            }
+        } else {
+            Notice {
+                ok: false,
+                text: last_err.unwrap_or_else(|| "Failed to move threats to Trash.".into()),
+                refresh: None,
+            }
+        };
+        apply_notice(state, notice);
+    });
+}
+
 pub fn start_cloud(mut state: Signal<AppState>) {
     if state.read().busy {
         return;
     }
     let home = state.read().home.clone();
+    let unlimited = state.read().unlimited_resources;
     arm(&mut state.write());
     state.write().status = "scanning";
     spawn(async move {
-        let folders = tokio::task::spawn_blocking(move || local_cloud_folders(&home))
-            .await
-            .unwrap_or_default();
+        let folders = tokio::task::spawn_blocking(move || {
+            local_cloud_folders_with_options(&home, unlimited)
+        })
+        .await
+        .unwrap_or_default();
         state.write().cloud = folders;
         finish_and_pump(state);
     });
@@ -888,22 +1111,34 @@ pub fn load_apps(mut state: Signal<AppState>) {
 }
 
 pub fn trash_space(mut state: Signal<AppState>, paths: Vec<PathBuf>) {
-    if state.read().busy {
+    if state.read().busy || paths.is_empty() {
         return;
     }
     let home = state.read().home.clone();
-    let root = PathBuf::from(state.read().space_root.trim());
+    let root = state
+        .read()
+        .space_volume
+        .as_ref()
+        .map(|v| v.scan_root.clone())
+        .unwrap_or_else(|| PathBuf::from(state.read().space_root.trim()));
     arm(&mut state.write());
     state.write().status = "cleaning";
     spawn(async move {
-        let notice = match trash_selected(&root, &home, &paths) {
-            Ok(count) => Notice {
-                ok: true,
-                text: format!(
-                    "Moved {count} files to the Trash. Open the Trash to put them back."
-                ),
-                refresh: Some(Screen::Space),
-            },
+        let res = tokio::task::spawn_blocking(move || trash_selected(&root, &home, &paths))
+            .await
+            .unwrap_or_else(|e| Err(format!("Task error: {e}")));
+        let notice = match res {
+            Ok(count) => {
+                state.write().space_selected.clear();
+                state.write().space_selected_bytes.clear();
+                Notice {
+                    ok: true,
+                    text: format!(
+                        "Moved {count} item(s) to the Trash. Open the Trash to put them back."
+                    ),
+                    refresh: Some(Screen::Space),
+                }
+            }
             Err(err) => Notice {
                 ok: false,
                 text: err,
@@ -927,12 +1162,17 @@ pub fn start_threat(mut state: Signal<AppState>) {
         });
         return;
     }
+    let unlimited = state.read().unlimited_resources;
     state.write().threat = None;
+    state.write().threat_selected.clear();
     let home = state.read().home.clone();
     arm(&mut state.write());
     state.write().status = "scanning";
     spawn(async move {
-        let result = tokio::task::spawn_blocking(move || prepare_and_scan(&home, &root)).await;
+        let result = tokio::task::spawn_blocking(move || {
+            prepare_and_scan_with_options(&home, &root, unlimited)
+        })
+        .await;
         match result {
             Ok(Ok(report)) => state.write().threat = Some(report),
             Ok(Err(text)) => {
@@ -1139,14 +1379,21 @@ pub fn start_space(mut state: Signal<AppState>, force_rescan: bool) {
     }
 
     let shallow_dirs = engine::parse_shallow_dir_names(&state.read().space_exclude_dirs);
+    let unlimited_resources = state.read().unlimited_resources;
+    let options = SpaceScanOptions {
+        shallow_dirs,
+        unlimited_resources,
+        use_default_excludes_when_empty: false,
+    };
 
     spawn(async move {
-        let volume = scan_space_volume_with_options(
+        let volume = scan_space_volume_with_config(
             scan_root,
             Some(control_for_scan),
             Some(tx),
-            shallow_dirs,
-        ).await;
+            options,
+        )
+        .await;
         let report = space_report_at(&volume, &view_folder).unwrap_or(SpaceReport {
             root: view_folder.clone(),
             total: 0,
@@ -1287,6 +1534,7 @@ pub fn start_scan(mut state: Signal<AppState>) {
     let filename_query = state.read().filename_query.clone();
     let exclude_dirs = state.read().exclude_dirs.clone();
     let home = state.read().home.clone();
+    let unlimited_resources = state.read().unlimited_resources;
 
     let names: Vec<String> = filename_query
         .split(',')
@@ -1323,6 +1571,7 @@ pub fn start_scan(mut state: Signal<AppState>) {
         let mut s = state.write();
         s.notice = None;
         s.detections.clear();
+        s.protection_selected.clear();
         s.scanned = 0;
         s.detection_count = 0;
         s.errors = 0;
@@ -1345,6 +1594,7 @@ pub fn start_scan(mut state: Signal<AppState>) {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect(),
+        unlimited_resources,
         ..ScanConfig::new(&root_path)
     };
     {
@@ -1508,8 +1758,12 @@ pub fn perform_confirm(state: Signal<AppState>, kind: ConfirmKind) {
         ConfirmKind::TrashRoot(path) => trash(state, path),
         ConfirmKind::TrashRoots(paths) => trash_roots(state, paths),
         ConfirmKind::TrashDownload(path) => trash_download(state, path),
+        ConfirmKind::TrashDownloads(paths) => trash_downloads(state, paths),
         ConfirmKind::TrashSpace(paths) => trash_space(state, paths),
         ConfirmKind::TrashThreat(path) => trash_threat(state, path),
+        ConfirmKind::TrashThreats(paths) => trash_threats(state, paths),
+        ConfirmKind::TrashDuplicates(paths) => trash_duplicates(state, paths),
+        ConfirmKind::TrashDetections(paths) => trash_detections(state, paths),
         ConfirmKind::Reindex => run_tool(state, Tool::Reindex),
         ConfirmKind::InstallUpdate {
             tag,

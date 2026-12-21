@@ -29,15 +29,19 @@ pub use access::{folder_access, AccessStatus};
 pub use apps::{cached_bundle_icon, installed_apps, survey_leftovers, InstalledApp, LeftoverHit};
 pub use care::{run_care, CareReport, CareState, ModuleResult};
 pub use cleanup::{
-    dev_junk_roots, directory_size, general_junk_candidates, junk_candidates, junk_roots,
-    move_download_to_trash, move_root_to_trash, JunkRoot,
+    dev_junk_roots, dev_junk_roots_with_options, directory_size, directory_size_with_options,
+    general_junk_candidates, junk_candidates, junk_roots, junk_roots_with_options,
+    move_download_to_trash, move_root_to_trash, move_user_path_to_trash, JunkRoot,
 };
-pub use duplicates::{find_duplicates, resolve_duplicate_scan_root, DuplicateGroup, DuplicateReport};
-pub use cloud::{local_cloud_folders, CloudFolder};
-pub use clutter::{large_downloads, LargeFile};
+pub use duplicates::{
+    find_duplicates, find_duplicates_with_options, resolve_duplicate_scan_root,
+    trash_duplicate_file, DuplicateGroup, DuplicateReport,
+};
+pub use cloud::{local_cloud_folders, local_cloud_folders_with_options, CloudFolder};
+pub use clutter::{large_downloads, large_downloads_with_options, LargeFile};
 pub use control::ExecutionControl;
 pub use detect::{Detector, ExtensionWatchDetector, MetadataDetector};
-pub use enumerate::{walk, walk_resilient, Chunk, WalkOptions};
+pub use enumerate::{walk, walk_resilient, walk_resilient_parallel, Chunk, WalkOptions};
 pub use error::ScanError;
 pub use error_log::{append_scan_error_log, scan_error_log_path};
 pub use event::{Detection, ScanEvent};
@@ -56,15 +60,19 @@ pub use telemetry::{
 pub use remove::{RemovalPlan, RemoveTask};
 pub use scan::{run_scan, ScanConfig};
 pub use space::{
-    cloud_status, computer_root, deletion_units, home_folder_access, is_spared, normalize_space_path,
-    effective_shallow_dir_names, parse_shallow_dir_names, scan_space, scan_space_volume,
+    cloud_status, computer_root, deletion_units, home_folder_access, is_spared,
+    is_system_protected_path, normalize_space_path, effective_shallow_dir_names,
+    parse_shallow_dir_names, scan_space, scan_space_volume, scan_space_volume_with_config,
     scan_space_volume_with_options, scan_space_volume_with_progress, shallow_dir_basename_match,
     shallow_dir_name_match, is_shallow_path, space_entry_size_only, DEFAULT_SPACE_SHALLOW_DIR_NAMES,
     space_folder, space_report_at, trash_selected, volume_contains, CloudScannerStrategy, CloudStatus,
-    DeletionUnit, SpaceEntity, SpaceFolder,
-    SpaceNode, SpaceProgress, SpaceReport, SpaceVolumeScan, SPACE_LENS_BUBBLE_THRESHOLD,
+    DeletionUnit, SpaceEntity, SpaceFolder, SpaceNode, SpaceProgress, SpaceReport, SpaceScanOptions,
+    SpaceVolumeScan, SPACE_LENS_BUBBLE_THRESHOLD,
 };
-pub use threats::{prepare_and_scan, remember_ignore, trash_threat, ThreatHit, ThreatReport};
+pub use threats::{
+    prepare_and_scan, prepare_and_scan_with_options, remember_ignore, scan_threats_with_options,
+    trash_threat, ThreatHit, ThreatReport,
+};
 
 #[cfg(test)]
 mod tests {
@@ -275,5 +283,37 @@ mod tests {
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("/some/path — permission denied"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn scan_unlimited_resources_finds_files_without_deadlock() {
+        let dir = std::env::temp_dir().join(format!("rust_utility_unlim_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for i in 0..8 {
+            let sub = dir.join(format!("dir_{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(format!("file_{i}.dmg")), b"x").unwrap();
+            std::fs::write(sub.join(format!("file_{i}.txt")), b"y").unwrap();
+        }
+        let control = Arc::new(ExecutionControl::new());
+        let detector = Arc::new(ExtensionWatchDetector::new(["dmg"]));
+        let (tx, mut rx) = mpsc::channel(64);
+        let config = ScanConfig {
+            unlimited_resources: true,
+            ..ScanConfig::new(&dir)
+        };
+        run_scan(config, detector, control, tx).await;
+        let mut hits = 0usize;
+        let mut finished = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                ScanEvent::Detection(_) => hits += 1,
+                ScanEvent::Finished { .. } => finished = true,
+                _ => {}
+            }
+        }
+        assert!(finished);
+        assert_eq!(hits, 8);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

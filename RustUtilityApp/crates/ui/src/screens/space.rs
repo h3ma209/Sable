@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use dioxus::prelude::*;
-use engine::{computer_root, effective_shallow_dir_names, is_shallow_path, parse_shallow_dir_names};
+use engine::{computer_root, is_shallow_path, is_system_protected_path, parse_shallow_dir_names};
 
 use crate::actions::{space_back, space_forward, space_open, start_space, stop_space};
 use crate::assets::{ICON_FOLDER, ICON_HOUSE};
-use crate::components::{NoticeBanner, PageHeader, Safety};
-use crate::state::{AppState, Screen};
+use crate::components::{NoticeBanner, PageHeader, Safety, UnlimitedToggle};
+use crate::state::{AppState, Confirm, ConfirmKind, Screen};
 use crate::util::{file_name, format_bytes, format_count, is_dev_artifact, pretty, reveal, space_category_style};
 
 #[component]
@@ -19,9 +19,9 @@ pub fn SpaceScreen(mut state: Signal<AppState>) -> Element {
     let can_forward = !state.read().space_future.is_empty();
     let filter = state.read().space_filter.clone();
     let space_exclude_dirs = state.read().space_exclude_dirs.clone();
-    let shallow_names =
-        effective_shallow_dir_names(&parse_shallow_dir_names(&space_exclude_dirs));
+    let shallow_names = parse_shallow_dir_names(&space_exclude_dirs);
     let sort_mode = state.read().space_sort;
+    let selected = state.read().space_selected.clone();
 
     let done_bytes = state.read().space_progress_bytes;
     let total_bytes = state.read().space_progress_total_bytes.max(done_bytes.max(1));
@@ -59,8 +59,8 @@ pub fn SpaceScreen(mut state: Signal<AppState>) -> Element {
     rsx! {
         PageHeader {
             screen: Screen::Space,
-            subtitle: "One scan builds a map. Click folders or breadcrumbs to drill in without rescanning.",
-            safety: Safety::ReadOnly,
+            subtitle: "One scan builds a map. Click folders or breadcrumbs to drill in, or select items to Trash.",
+            safety: Safety::Trash,
             action_label: Some(if busy { "Stop".into() } else { "Rescan".into() }),
             action_enabled: true,
             on_action: Some(EventHandler::new(move |_| {
@@ -135,6 +135,7 @@ pub fn SpaceScreen(mut state: Signal<AppState>) -> Element {
                     value: "{filter}",
                     oninput: move |e| state.write().space_filter = e.value(),
                 }
+                UnlimitedToggle { state }
             }
         }
 
@@ -203,30 +204,85 @@ pub fn SpaceScreen(mut state: Signal<AppState>) -> Element {
                     }),
                 }
 
+                let deletable_paths: Vec<PathBuf> = children
+                    .iter()
+                    .filter(|c| !is_system_protected_path(&c.path) && c.path != home)
+                    .map(|c| c.path.clone())
+                    .collect();
+                let selected_visible: Vec<PathBuf> = deletable_paths
+                    .iter()
+                    .filter(|p| selected.contains(*p))
+                    .cloned()
+                    .collect();
+                let sel_count = selected_visible.len();
+                let all_selected = !deletable_paths.is_empty() && sel_count == deletable_paths.len();
+                let deletable_for_all = deletable_paths.clone();
+                let sel_for_delete = selected_visible.clone();
+
                 rsx! {
-                    div { class: "summary-bar", style: "display: flex; justify-content: space-between; align-items: center;",
-                        div { style: "display: flex; gap: 12px; align-items: center;",
+                    div { class: "summary-bar", style: "display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;",
+                        div { style: "display: flex; gap: 12px; align-items: center; flex-wrap: wrap;",
                             span { "Folder: " strong { "{format_bytes(report.total)}" } }
                             span { strong { "{children.len()}" } " visible" }
+                            if sel_count > 0 {
+                                span { strong { "{sel_count}" } " selected" }
+                            }
                         }
-                        div { class: "tabs", style: "margin: 0;",
+                        div { style: "display: flex; gap: 8px; align-items: center; flex-wrap: wrap;",
                             button {
-                                class: if sort_mode == 0 { "tab active" } else { "tab" },
+                                class: "btn btn-ghost",
                                 style: "padding: 3px 10px; font-size: 11px;",
-                                onclick: move |_| state.write().space_sort = 0,
-                                "Size"
+                                disabled: busy || deletable_paths.is_empty(),
+                                onclick: move |_| {
+                                    let mut s = state.write();
+                                    if all_selected {
+                                        for p in &deletable_for_all {
+                                            s.space_selected.remove(p);
+                                        }
+                                    } else {
+                                        for p in &deletable_for_all {
+                                            s.space_selected.insert(p.clone());
+                                        }
+                                    }
+                                },
+                                if all_selected { "Clear selection" } else { "Select all" }
                             }
-                            button {
-                                class: if sort_mode == 1 { "tab active" } else { "tab" },
-                                style: "padding: 3px 10px; font-size: 11px;",
-                                onclick: move |_| state.write().space_sort = 1,
-                                "Name"
+                            if sel_count > 0 {
+                                button {
+                                    class: "btn btn-danger",
+                                    style: "padding: 3px 10px; font-size: 11px;",
+                                    disabled: busy,
+                                    onclick: move |_| {
+                                        let count = sel_for_delete.len();
+                                        state.write().confirm = Some(Confirm {
+                                            heading: format!("Move {count} item(s) to Trash?"),
+                                            body: "Selected files and folders will be moved to the Trash so you can restore them if needed.".into(),
+                                            action: "Move to Trash",
+                                            kind: ConfirmKind::TrashSpace(sel_for_delete.clone()),
+                                        });
+                                    },
+                                    "Delete Selected ({sel_count})"
+                                }
                             }
-                            button {
-                                class: if sort_mode == 2 { "tab active" } else { "tab" },
-                                style: "padding: 3px 10px; font-size: 11px;",
-                                onclick: move |_| state.write().space_sort = 2,
-                                "Type"
+                            div { class: "tabs", style: "margin: 0;",
+                                button {
+                                    class: if sort_mode == 0 { "tab active" } else { "tab" },
+                                    style: "padding: 3px 10px; font-size: 11px;",
+                                    onclick: move |_| state.write().space_sort = 0,
+                                    "Size"
+                                }
+                                button {
+                                    class: if sort_mode == 1 { "tab active" } else { "tab" },
+                                    style: "padding: 3px 10px; font-size: 11px;",
+                                    onclick: move |_| state.write().space_sort = 1,
+                                    "Name"
+                                }
+                                button {
+                                    class: if sort_mode == 2 { "tab active" } else { "tab" },
+                                    style: "padding: 3px 10px; font-size: 11px;",
+                                    onclick: move |_| state.write().space_sort = 2,
+                                    "Type"
+                                }
                             }
                         }
                     }
@@ -238,18 +294,38 @@ pub fn SpaceScreen(mut state: Signal<AppState>) -> Element {
                                 let path = child.path.clone();
                                 let path_open = child.path.clone();
                                 let path_reveal = child.path.clone();
+                                let path_check = child.path.clone();
+                                let path_trash = child.path.clone();
                                 let bytes = child.bytes;
                                 let is_dir = child.is_directory;
                                 let pct = ((child.bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
                                 let name = file_name(&child.path);
+                                let name_confirm = name.clone();
                                 let (cat_color, cat_label) = space_category_style(is_dir, &name);
                                 let is_dev = is_dev_artifact(&name);
                                 let size_only = child.size_only
                                     || (is_dir && is_shallow_path(&child.path, &shallow_names));
                                 let can_drill = is_dir && !size_only;
+                                let can_delete = !is_system_protected_path(&child.path) && child.path != home;
+                                let checked = selected.contains(&path);
 
                                 rsx! {
                                     div { class: "row", style: "align-items: center;",
+                                        input {
+                                            r#type: "checkbox",
+                                            checked: checked,
+                                            disabled: busy || !can_delete,
+                                            style: "margin-right: 8px; cursor: pointer;",
+                                            onclick: move |e| e.stop_propagation(),
+                                            onchange: move |e| {
+                                                let mut s = state.write();
+                                                if e.checked() {
+                                                    s.space_selected.insert(path_check.clone());
+                                                } else {
+                                                    s.space_selected.remove(&path_check);
+                                                }
+                                            },
+                                        }
                                         div {
                                             class: "row-body",
                                             style: "cursor: pointer;",
@@ -338,6 +414,24 @@ pub fn SpaceScreen(mut state: Signal<AppState>) -> Element {
                                                     path { d: "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" }
                                                 }
                                                 span { "Finder" }
+                                            }
+                                            if can_delete {
+                                                button {
+                                                    class: "btn btn-danger",
+                                                    style: "font-size: 11px; padding: 4px 8px; border-radius: 6px;",
+                                                    disabled: busy,
+                                                    title: "Move to Trash",
+                                                    onclick: move |e| {
+                                                        e.stop_propagation();
+                                                        state.write().confirm = Some(Confirm {
+                                                            heading: format!("Move \"{name_confirm}\" to Trash?"),
+                                                            body: format!("{} will be moved to the Trash.", path_trash.display()),
+                                                            action: "Move to Trash",
+                                                            kind: ConfirmKind::TrashSpace(vec![path_trash.clone()]),
+                                                        });
+                                                    },
+                                                    "Delete"
+                                                }
                                             }
                                         }
                                     }

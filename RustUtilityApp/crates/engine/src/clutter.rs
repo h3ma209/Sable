@@ -8,7 +8,17 @@ pub struct LargeFile {
 
 /// Files under `~/Downloads` at or above `min_bytes`. Read-only. Skips symlinks.
 pub fn large_downloads(home: &Path, min_bytes: u64) -> Vec<LargeFile> {
+    large_downloads_with_options(home, min_bytes, false)
+}
+
+pub fn large_downloads_with_options(
+    home: &Path,
+    min_bytes: u64,
+    unlimited_resources: bool,
+) -> Vec<LargeFile> {
     let root = home.join("Downloads");
+    let max_seen = if unlimited_resources { usize::MAX } else { 8_000 };
+    let max_found = if unlimited_resources { usize::MAX } else { 40 };
     let mut found = Vec::new();
     let mut stack = vec![root];
     let mut seen = 0usize;
@@ -19,7 +29,7 @@ pub fn large_downloads(home: &Path, min_bytes: u64) -> Vec<LargeFile> {
         };
         for entry in entries.flatten() {
             seen += 1;
-            if seen > 8_000 || found.len() >= 40 {
+            if seen > max_seen || found.len() >= max_found {
                 found.sort_by(|a: &LargeFile, b: &LargeFile| b.bytes.cmp(&a.bytes));
                 return found;
             }
@@ -32,7 +42,7 @@ pub fn large_downloads(home: &Path, min_bytes: u64) -> Vec<LargeFile> {
                 continue;
             }
             if meta.is_dir() {
-                if seen < 8_000 {
+                if seen < max_seen {
                     stack.push(path);
                 }
             } else if meta.len() >= min_bytes {

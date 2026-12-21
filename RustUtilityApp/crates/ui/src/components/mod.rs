@@ -14,5 +14,5 @@ pub use monitor::{
 };
 pub use monitor_processes::MonitorProcessWorkspace;
 pub use notice::NoticeBanner;
-pub use page::{PageHeader, Safety};
+pub use page::{PageHeader, Safety, UnlimitedToggle};
 pub use sidebar::Sidebar;

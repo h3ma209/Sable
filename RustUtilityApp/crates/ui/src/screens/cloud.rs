@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 
 use crate::actions::load;
-use crate::components::{NoticeBanner, PageHeader, Safety};
+use crate::components::{NoticeBanner, PageHeader, Safety, UnlimitedToggle};
 use crate::state::{AppState, Screen};
 use crate::util::{format_bytes, pretty, reveal};
 
@@ -26,6 +26,9 @@ pub fn CloudScreen(mut state: Signal<AppState>) -> Element {
             })),
         }
         NoticeBanner { state }
+        div { style: "display: flex; justify-content: flex-end; margin-bottom: 10px;",
+            UnlimitedToggle { state }
+        }
 
         if cloud.is_empty() {
             div { class: "card",

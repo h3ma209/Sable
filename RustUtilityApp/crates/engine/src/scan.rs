@@ -18,6 +18,7 @@ pub struct ScanConfig {
     pub follow_symlinks: bool,
     pub check_concurrency: usize,
     pub exclude_dirs: Vec<String>,
+    pub unlimited_resources: bool,
 }
 
 impl ScanConfig {
@@ -28,6 +29,7 @@ impl ScanConfig {
             follow_symlinks: false,
             check_concurrency: 8,
             exclude_dirs: Vec::new(),
+            unlimited_resources: false,
         }
     }
 }
@@ -44,7 +46,17 @@ pub async fn run_scan(
     let mut errors = 0u64;
     let walk_errors = Arc::new(AtomicU64::new(0));
 
-    let (chunk_tx, mut chunk_rx) = mpsc::channel(4);
+    let unlimited = config.unlimited_resources;
+    let effective_chunk = if unlimited {
+        config.chunk_size.max(256)
+    } else {
+        config.chunk_size.max(1)
+    };
+    let cpu_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let channel_cap = if unlimited { 32 } else { 4 };
+    let (chunk_tx, mut chunk_rx) = mpsc::channel(channel_cap);
     let walk_control = Arc::clone(&control);
     let walk_events = events.clone();
     let walk_error_count = Arc::clone(&walk_errors);
@@ -56,27 +68,45 @@ pub async fn run_scan(
                 let name_lower = name.to_ascii_lowercase();
                 exclude_dirs.iter().any(|ex| {
                     let ex_clean = ex.trim().trim_matches('/').to_ascii_lowercase();
-                    !ex_clean.is_empty() && (name_lower == ex_clean || name_lower.contains(&ex_clean))
+                    !ex_clean.is_empty() && name_lower == ex_clean
                 })
             } else {
                 false
             }
         }),
-        ..WalkOptions::new(config.root.clone(), config.chunk_size)
+        ..WalkOptions::new(config.root.clone(), effective_chunk)
     };
-    let walk = tokio::spawn(async move {
-        enumerate::walk_resilient(walk_opts, &walk_control, chunk_tx, |err| {
-            walk_error_count.fetch_add(1, Ordering::Relaxed);
-            let (path, message) = match err {
-                ScanError::Io { path, source } => (path, source.to_string()),
-                other => (PathBuf::new(), other.to_string()),
-            };
-            let _ = walk_events.try_send(ScanEvent::Error { path, message });
+    let walk = if unlimited {
+        let workers = cpu_count.clamp(2, 64);
+        tokio::task::spawn_blocking(move || {
+            enumerate::walk_resilient_parallel(walk_opts, walk_control, chunk_tx, workers, |err| {
+                walk_error_count.fetch_add(1, Ordering::Relaxed);
+                let (path, message) = match err {
+                    ScanError::Io { path, source } => (path, source.to_string()),
+                    other => (PathBuf::new(), other.to_string()),
+                };
+                let _ = walk_events.try_send(ScanEvent::Error { path, message });
+            })
         })
-        .await
-    });
+    } else {
+        tokio::spawn(async move {
+            enumerate::walk_resilient(walk_opts, &walk_control, chunk_tx, |err| {
+                walk_error_count.fetch_add(1, Ordering::Relaxed);
+                let (path, message) = match err {
+                    ScanError::Io { path, source } => (path, source.to_string()),
+                    other => (PathBuf::new(), other.to_string()),
+                };
+                let _ = walk_events.try_send(ScanEvent::Error { path, message });
+            })
+            .await
+        })
+    };
 
-    let limit = config.check_concurrency.max(1);
+    let limit = if unlimited {
+        (cpu_count * 4).clamp(16, 128)
+    } else {
+        config.check_concurrency.max(1)
+    };
     let semaphore = Arc::new(Semaphore::new(limit));
 
     loop {

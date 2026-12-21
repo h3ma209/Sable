@@ -1,6 +1,6 @@
 [package]
 name = "sable"
-version = "0.3.15"
+version = "0.3.16"
 edition = "2021"
 description = "Mac app for disk space, caches, and downloads you choose to trash"
 license = "MIT"

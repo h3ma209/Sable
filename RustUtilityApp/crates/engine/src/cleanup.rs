@@ -92,15 +92,19 @@ pub fn junk_candidates(home: &Path) -> Vec<(&'static str, PathBuf)> {
     general_junk_candidates(home)
 }
 
-fn survey_candidates(candidates: Vec<(&'static str, PathBuf)>) -> Vec<JunkRoot> {
+fn survey_candidates(
+    candidates: Vec<(&'static str, PathBuf)>,
+    unlimited_resources: bool,
+) -> Vec<JunkRoot> {
     if candidates.is_empty() {
         return Vec::new();
     }
     let slots: Vec<std::sync::Mutex<Option<JunkRoot>>> =
         candidates.iter().map(|_| std::sync::Mutex::new(None)).collect();
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let max_workers = if unlimited_resources { 64 } else { 8 };
     let workers = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
+        .map(|n| n.get().clamp(2, max_workers))
         .unwrap_or(4)
         .min(candidates.len());
 
@@ -114,15 +118,21 @@ fn survey_candidates(candidates: Vec<(&'static str, PathBuf)>) -> Vec<JunkRoot> 
                     }
                     let (label, ref path) = candidates[i];
                     let exists = path.is_dir();
-                    let bytes = if exists { directory_size(path) } else { 0 };
-                    if let Ok(mut guard) = slots[i].lock() {
-                        *guard = Some(JunkRoot {
-                            label: label.to_string(),
-                            path: path.clone(),
-                            bytes,
-                            exists,
-                        });
-                    }
+                    let bytes = if exists {
+                        directory_size_with_options(path, unlimited_resources)
+                    } else {
+                        0
+                    };
+                    let mut guard = match slots[i].lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    *guard = Some(JunkRoot {
+                        label: label.to_string(),
+                        path: path.clone(),
+                        bytes,
+                        exists,
+                    });
                 }
             });
         }
@@ -130,18 +140,26 @@ fn survey_candidates(candidates: Vec<(&'static str, PathBuf)>) -> Vec<JunkRoot> 
 
     slots
         .into_iter()
-        .filter_map(|m| m.into_inner().ok().flatten())
+        .filter_map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()))
         .collect()
 }
 
 /// User-level cache and log roots named in the cleanup notes.
 /// Survey is read-only. Trash is a separate call and only accepts these roots.
 pub fn junk_roots(home: &Path) -> Vec<JunkRoot> {
-    survey_candidates(general_junk_candidates(home))
+    junk_roots_with_options(home, false)
+}
+
+pub fn junk_roots_with_options(home: &Path, unlimited_resources: bool) -> Vec<JunkRoot> {
+    survey_candidates(general_junk_candidates(home), unlimited_resources)
 }
 
 pub fn dev_junk_roots(home: &Path) -> Vec<JunkRoot> {
-    survey_candidates(dev_junk_candidates(home))
+    dev_junk_roots_with_options(home, false)
+}
+
+pub fn dev_junk_roots_with_options(home: &Path, unlimited_resources: bool) -> Vec<JunkRoot> {
+    survey_candidates(dev_junk_candidates(home), unlimited_resources)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +171,114 @@ pub struct JunkRoot {
 }
 
 pub fn directory_size(path: &Path) -> u64 {
+    directory_size_with_options(path, false)
+}
+
+pub fn directory_size_with_options(path: &Path, unlimited_resources: bool) -> u64 {
+    let max_seen = if unlimited_resources { usize::MAX } else { 80_000 };
+    if unlimited_resources {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        struct State {
+            stack: Vec<PathBuf>,
+            active: usize,
+        }
+        struct ActiveGuard<'a> {
+            state: &'a Mutex<State>,
+            cvar: &'a Condvar,
+        }
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                let mut g = match self.state.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                g.active = g.active.saturating_sub(1);
+                if (g.stack.is_empty() && g.active == 0) || !g.stack.is_empty() {
+                    self.cvar.notify_all();
+                }
+            }
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 32))
+            .unwrap_or(4);
+        let state = Mutex::new(State {
+            stack: vec![path.to_path_buf()],
+            active: 0,
+        });
+        let cvar = Condvar::new();
+        let total = AtomicU64::new(0);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let state_ref = &state;
+                let cvar_ref = &cvar;
+                let total_ref = &total;
+                s.spawn(move || {
+                    let mut local_total = 0u64;
+                    loop {
+                        let dir = {
+                            let mut g = match state_ref.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            loop {
+                                if let Some(d) = g.stack.pop() {
+                                    g.active += 1;
+                                    break d;
+                                }
+                                if g.active == 0 {
+                                    total_ref.fetch_add(local_total, Ordering::Relaxed);
+                                    cvar_ref.notify_all();
+                                    return;
+                                }
+                                g = match cvar_ref.wait(g) {
+                                    Ok(g) => g,
+                                    Err(p) => p.into_inner(),
+                                };
+                            }
+                        };
+                        let _guard = ActiveGuard {
+                            state: state_ref,
+                            cvar: cvar_ref,
+                        };
+                        let entries = match std::fs::read_dir(&dir) {
+                            Ok(e) => e,
+                            Err(_) => continue,
+                        };
+                        let mut subdirs = Vec::new();
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            let meta = match std::fs::symlink_metadata(&p) {
+                                Ok(m) => m,
+                                Err(_) => continue,
+                            };
+                            if meta.file_type().is_symlink() {
+                                continue;
+                            }
+                            if meta.is_dir() {
+                                subdirs.push(p);
+                            } else {
+                                local_total = local_total.saturating_add(meta.len());
+                            }
+                        }
+                        if !subdirs.is_empty() {
+                            let mut g = match state_ref.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            g.stack.extend(subdirs);
+                            cvar_ref.notify_all();
+                        }
+                    }
+                });
+            }
+        });
+        return total.load(Ordering::Relaxed);
+    }
+
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     let mut seen = 0usize;
@@ -163,7 +289,7 @@ pub fn directory_size(path: &Path) -> u64 {
         };
         for entry in entries.flatten() {
             seen += 1;
-            if seen > 80_000 {
+            if seen > max_seen {
                 return total;
             }
             let path = entry.path();
@@ -202,6 +328,17 @@ pub fn move_download_to_trash(home: &Path, path: &Path) -> Result<(), String> {
     let file = path.is_file();
     if !under || !file {
         return Err("only a file inside Downloads can be moved to the Trash".into());
+    }
+    finder_trash(path)
+}
+
+/// Moves a user-selected file or folder to Finder Trash. Refuses system-protected paths.
+pub fn move_user_path_to_trash(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("path does not exist".into());
+    }
+    if crate::space::is_system_protected_path(path) {
+        return Err("system-protected paths cannot be moved to the Trash".into());
     }
     finder_trash(path)
 }

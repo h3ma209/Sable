@@ -34,10 +34,32 @@ struct PathFilter {
 /// Only one blocking scan at a time — avoids several full trees in RAM when rescanning quickly.
 static SPACE_SCAN_SERIAL: Mutex<()> = Mutex::new(());
 
-/// Stop mapping individual children deeper than this (folder still gets total size via fast_dir_sum).
-const SPACE_MAP_MAX_DEPTH: usize = 18;
-/// Cap mapped directory nodes so home / “This Mac” scans stay bounded in memory.
-const SPACE_MAP_MAX_DIRECTORY_NODES: usize = 200_000;
+/// Stop mapping individual children deeper than this in normal mode (folder still gets total size via fast_dir_sum).
+const SPACE_MAP_MAX_DEPTH: usize = 32;
+/// Higher depth cap when unlimited resources mode is enabled.
+const SPACE_MAP_UNLIMITED_MAX_DEPTH: usize = 128;
+/// Cap mapped directory nodes in normal mode so home / “This Mac” scans stay bounded in memory.
+const SPACE_MAP_MAX_DIRECTORY_NODES: usize = 400_000;
+/// Cap for iterative `dir_sum_walk` stack in normal mode.
+const SPACE_SUM_MAX_STACK: usize = 16_384;
+
+#[derive(Clone, Debug, Default)]
+pub struct SpaceScanOptions {
+    pub shallow_dirs: Vec<String>,
+    pub unlimited_resources: bool,
+    /// When false and `shallow_dirs` is empty, nothing is excluded as size-only.
+    pub use_default_excludes_when_empty: bool,
+}
+
+impl SpaceScanOptions {
+    pub fn with_defaults(shallow_dirs: Vec<String>) -> Self {
+        Self {
+            shallow_dirs,
+            unlimited_resources: false,
+            use_default_excludes_when_empty: true,
+        }
+    }
+}
 
 /// Always size-only — never map individual children (merged with the UI exclude field).
 pub const DEFAULT_SPACE_SHALLOW_DIR_NAMES: &[&str] = &[
@@ -67,6 +89,10 @@ struct ScanTask {
     strategy: CloudScannerStrategy,
     shallow_dirs: Vec<String>,
     mapped_dirs: Arc<AtomicUsize>,
+    max_depth: usize,
+    max_mapped_dirs: usize,
+    max_sum_stack: usize,
+    unlimited_resources: bool,
 }
 
 /// Full tree node. Sable keeps one `rootNode` on the representation view model
@@ -256,10 +282,40 @@ pub async fn scan_space_volume_with_options(
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<SpaceProgress>>,
     shallow_dirs: Vec<String>,
 ) -> SpaceVolumeScan {
+    scan_space_volume_with_config(
+        scan_root,
+        control,
+        progress_tx,
+        SpaceScanOptions::with_defaults(shallow_dirs),
+    )
+    .await
+}
+
+pub async fn scan_space_volume_with_config(
+    scan_root: PathBuf,
+    control: Option<Arc<ExecutionControl>>,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<SpaceProgress>>,
+    options: SpaceScanOptions,
+) -> SpaceVolumeScan {
     let scan_root = PathBuf::from(normalize_space_path(&scan_root.display().to_string()));
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let shallow_dirs = effective_shallow_dir_names(&shallow_dirs);
-    let task = Arc::new(create_scan_task(&home, shallow_dirs));
+    let shallow_dirs = if options.use_default_excludes_when_empty {
+        effective_shallow_dir_names(&options.shallow_dirs)
+    } else {
+        options
+            .shallow_dirs
+            .iter()
+            .map(|s| s.trim().trim_matches('/').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let task = Arc::new(create_scan_task_with_options(
+        &home,
+        shallow_dirs,
+        options.unlimited_resources,
+    ));
     let root_dev = std::fs::symlink_metadata(&scan_root).map(|meta| meta.st_dev()).unwrap_or(0);
     let seen = Arc::new(Mutex::new(HashSet::new()));
     let scan_for_task = scan_root.clone();
@@ -388,7 +444,16 @@ pub async fn scan_space(root: PathBuf) -> SpaceReport {
     })
 }
 
+#[cfg(test)]
 fn create_scan_task(home: &Path, shallow_dirs: Vec<String>) -> ScanTask {
+    create_scan_task_with_options(home, shallow_dirs, false)
+}
+
+fn create_scan_task_with_options(
+    home: &Path,
+    shallow_dirs: Vec<String>,
+    unlimited_resources: bool,
+) -> ScanTask {
     let reminders = home.join("Library/Reminders");
     let fda_granted = folder_access(&reminders) == AccessStatus::Granted
         || folder_access(&home.join("Library/Mail")) == AccessStatus::Granted;
@@ -400,16 +465,37 @@ fn create_scan_task(home: &Path, shallow_dirs: Vec<String>) -> ScanTask {
         strategy: CloudScannerStrategy::UrlUbiquitousKeys,
         shallow_dirs,
         mapped_dirs: Arc::new(AtomicUsize::new(0)),
+        max_depth: if unlimited_resources {
+            SPACE_MAP_UNLIMITED_MAX_DEPTH
+        } else {
+            SPACE_MAP_MAX_DEPTH
+        },
+        max_mapped_dirs: if unlimited_resources {
+            usize::MAX
+        } else {
+            SPACE_MAP_MAX_DIRECTORY_NODES
+        },
+        max_sum_stack: if unlimited_resources {
+            usize::MAX
+        } else {
+            SPACE_SUM_MAX_STACK
+        },
+        unlimited_resources,
     }
 }
 
 fn map_budget_exhausted(task: &ScanTask) -> bool {
-    task.mapped_dirs.load(Ordering::Relaxed) >= SPACE_MAP_MAX_DIRECTORY_NODES
+    task.max_mapped_dirs != usize::MAX
+        && task.mapped_dirs.load(Ordering::Relaxed) >= task.max_mapped_dirs
 }
 
 fn note_mapped_directory(task: &ScanTask) -> bool {
+    if task.max_mapped_dirs == usize::MAX {
+        task.mapped_dirs.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
     let n = task.mapped_dirs.fetch_add(1, Ordering::Relaxed);
-    n < SPACE_MAP_MAX_DIRECTORY_NODES
+    n < task.max_mapped_dirs
 }
 
 /// Comma-separated folder basenames from Space Lens ("node_modules, .gradle, …").
@@ -455,10 +541,10 @@ pub fn is_shallow_path(path: &Path, shallow_patterns: &[String]) -> bool {
 
         if clean.contains('/') {
             let suffix = format!("/{}", clean);
-            if path_str_lower.ends_with(&clean) || path_str_lower.ends_with(&suffix) {
-                return true;
-            }
-            if path_str_lower == clean || path_str_lower == format!("/{}", clean) {
+            if path_str_lower == clean
+                || path_str_lower == suffix
+                || path_str_lower.ends_with(&suffix)
+            {
                 return true;
             }
             false
@@ -534,7 +620,7 @@ fn dir_sum_walk(
         if tracker.is_canceled() {
             break;
         }
-        if stack.len() > 4096 {
+        if stack.len() > task.max_sum_stack {
             break;
         }
         let entries = match std::fs::read_dir(&current) {
@@ -630,7 +716,9 @@ fn directory_entries(task: &ScanTask, directory: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// Sequential child build — parallel rayon subtrees spiked RAM on wide folders (e.g. ~/Library).
+/// Child build: uses a bounded `std::thread::scope` worker pool at shallow levels
+/// when `unlimited_resources` is enabled, sequential otherwise.
+/// Lock ordering: `seen` is only acquired briefly and never held across I/O or other locks.
 fn build_children(
     entries: Vec<PathBuf>,
     root_dev: u64,
@@ -641,6 +729,42 @@ fn build_children(
 ) -> Vec<SpaceEntity> {
     if entries.is_empty() || tracker.is_canceled() {
         return Vec::new();
+    }
+    if task.unlimited_resources && depth <= 1 && entries.len() > 1 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 64))
+            .unwrap_or(4)
+            .min(entries.len());
+        let slots: Vec<Mutex<Option<SpaceEntity>>> =
+            entries.iter().map(|_| Mutex::new(None)).collect();
+        let next_idx = AtomicUsize::new(0);
+        let entries_ref = &entries;
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    if tracker.is_canceled() {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= entries_ref.len() {
+                        break;
+                    }
+                    let path = entries_ref[i].clone();
+                    let entity = build_entity(path, root_dev, task, seen, tracker, depth + 1);
+                    if let Some(e) = entity {
+                        let mut guard = match slots[i].lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        *guard = Some(e);
+                    }
+                });
+            }
+        });
+        return slots
+            .into_iter()
+            .filter_map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()))
+            .collect();
     }
     entries
         .into_iter()
@@ -702,7 +826,10 @@ fn build_entity(
         tracker.record_item(0, &path);
         let id = (meta.st_dev(), meta.st_ino());
         {
-            let mut guard = seen.lock().ok()?;
+            let mut guard = match seen.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             if !guard.insert(id) {
                 return Some(SpaceEntity {
                     path,
@@ -735,7 +862,7 @@ fn build_entity(
             });
         }
 
-        let collapse_depth = depth >= SPACE_MAP_MAX_DEPTH;
+        let collapse_depth = depth >= task.max_depth;
         let collapse_budget = map_budget_exhausted(task);
         if collapse_depth || collapse_budget {
             let (bytes, leaves) = fast_dir_sum(&path, tracker, task);
@@ -791,7 +918,11 @@ fn build_entity(
     // Files with nlink <= 1 cannot appear under multiple paths, skipping lock contention.
     if nlink > 1 {
         let id = (meta.st_dev(), meta.st_ino());
-        if !seen.lock().ok()?.insert(id) {
+        let inserted = match seen.lock() {
+            Ok(mut g) => g.insert(id),
+            Err(poisoned) => poisoned.into_inner().insert(id),
+        };
+        if !inserted {
             return Some(SpaceEntity {
                 path,
                 bytes: 0,
@@ -1031,17 +1162,45 @@ pub fn is_spared(path: &Path, home: &Path) -> bool {
         || path.starts_with(home.join("Library"))
 }
 
+pub fn is_system_protected_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let blocked = [
+        "/System", "/usr", "/bin", "/sbin", "/Library", "/private", "/dev", "/net", "/Volumes",
+    ];
+    if path == Path::new("/") {
+        return true;
+    }
+    blocked
+        .iter()
+        .any(|prefix| text == *prefix || text.starts_with(&format!("{prefix}/")))
+}
+
 pub fn trash_selected(root: &Path, home: &Path, paths: &[PathBuf]) -> Result<usize, String> {
+    let root_aliases = path_aliases(root);
+    let home_aliases = path_aliases(home);
     let mut moved = 0usize;
+    let mut last_err = None;
     for path in paths {
-        if is_spared(path, home) || !path.starts_with(root) || path == root || !path.is_file() {
+        if !path.exists() {
             continue;
         }
-        finder_trash(path)?;
-        moved += 1;
+        let target_aliases = path_aliases(path);
+        let under_root = target_aliases.iter().any(|t| {
+            root_aliases
+                .iter()
+                .any(|r| t.starts_with(r) && t != r)
+        });
+        let is_home = target_aliases.iter().any(|t| home_aliases.contains(t));
+        if !under_root || is_home || is_system_protected_path(path) {
+            continue;
+        }
+        match finder_trash(path) {
+            Ok(()) => moved += 1,
+            Err(err) => last_err = Some(err),
+        }
     }
     if moved == 0 {
-        Err("nothing removable was selected".into())
+        Err(last_err.unwrap_or_else(|| "nothing removable was selected".into()))
     } else {
         Ok(moved)
     }
@@ -1279,6 +1438,28 @@ mod tests {
         // Substrings must NOT match bare name
         assert!(!is_shallow_path(Path::new("/Users/test/node_modules_backup"), &patterns));
         assert!(!is_shallow_path(Path::new("/Users/test/my-node_modules"), &patterns));
+        // Subpath pattern must enforce segment boundary
+        assert!(!is_shallow_path(Path::new("/Users/test/myparent1/cache"), &patterns));
+    }
+
+    #[tokio::test]
+    async fn empty_excludes_with_flag_maps_default_named_dirs() {
+        let dir = std::env::temp_dir().join(format!("rust_utility_nodefault_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let build_dir = dir.join("build");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("artifact.bin"), vec![b'a'; 4096]).unwrap();
+
+        let opts = SpaceScanOptions {
+            shallow_dirs: Vec::new(),
+            unlimited_resources: true,
+            use_default_excludes_when_empty: false,
+        };
+        let vol = scan_space_volume_with_config(dir.clone(), None, None, opts).await;
+        let build_node = vol.root.children.iter().find(|c| c.path.ends_with("build")).expect("build exists");
+        assert!(!build_node.size_only, "build must NOT be size_only when excludes are empty");
+        assert!(!build_node.children.is_empty(), "build children must be mapped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

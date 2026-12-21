@@ -51,3 +51,29 @@ pub fn PageHeader(
         }
     }
 }
+
+/// Toggle button for unlimited multi-core / worker-thread resource usage during scans.
+#[component]
+pub fn UnlimitedToggle(mut state: Signal<crate::state::AppState>) -> Element {
+    let enabled = state.read().unlimited_resources;
+    let busy = state.read().busy;
+    let border = if enabled { "rgba(245, 158, 11, 0.6)" } else { "rgba(255, 255, 255, 0.14)" };
+    let bg = if enabled { "rgba(245, 158, 11, 0.14)" } else { "rgba(255, 255, 255, 0.04)" };
+    let color = if enabled { "#f59e0b" } else { "var(--ink-mute)" };
+    rsx! {
+        label {
+            style: "display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; user-select: none; padding: 4px 10px; border-radius: 999px; border: 1px solid {border}; background: {bg}; color: {color};",
+            title: "Use all CPU cores & worker threads without artificial scan caps for faster finishing (thread-safe).",
+            input {
+                r#type: "checkbox",
+                checked: enabled,
+                disabled: busy,
+                style: "accent-color: #f59e0b; cursor: pointer;",
+                onchange: move |e| {
+                    state.write().unlimited_resources = e.checked();
+                },
+            }
+            span { style: "font-weight: 600;", "Unlimited Resources" }
+        }
+    }
+}

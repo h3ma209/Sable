@@ -159,7 +159,19 @@ fn download_feed(dest: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 pub fn scan_threats(root: &Path, signatures: &HashSet<String>, ignore: &HashSet<PathBuf>) -> ThreatReport {
+    scan_threats_with_options(root, signatures, ignore, false)
+}
+
+pub fn scan_threats_with_options(
+    root: &Path,
+    signatures: &HashSet<String>,
+    ignore: &HashSet<PathBuf>,
+    unlimited_resources: bool,
+) -> ThreatReport {
+    let max_files = if unlimited_resources { u64::MAX } else { MAX_FILES };
+    let max_depth = if unlimited_resources { 32 } else { MAX_DEPTH };
     let mut report = ThreatReport {
         root: root.to_path_buf(),
         hits: Vec::new(),
@@ -169,9 +181,10 @@ pub fn scan_threats(root: &Path, signatures: &HashSet<String>, ignore: &HashSet<
         signature_count: signatures.len(),
         signatures_note: String::new(),
     };
+    let mut to_hash: Vec<(PathBuf, u64)> = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0u32)];
     while let Some((dir, depth)) = stack.pop() {
-        if report.scanned >= MAX_FILES {
+        if report.scanned >= max_files {
             break;
         }
         let entries = match fs::read_dir(&dir) {
@@ -182,7 +195,7 @@ pub fn scan_threats(root: &Path, signatures: &HashSet<String>, ignore: &HashSet<
             }
         };
         for entry in entries.flatten() {
-            if report.scanned >= MAX_FILES {
+            if report.scanned >= max_files {
                 break;
             }
             let path = entry.path();
@@ -200,7 +213,7 @@ pub fn scan_threats(root: &Path, signatures: &HashSet<String>, ignore: &HashSet<
                 continue;
             }
             if meta.is_dir() {
-                if depth < MAX_DEPTH {
+                if depth < max_depth {
                     stack.push((path, depth + 1));
                 }
                 continue;
@@ -208,7 +221,7 @@ pub fn scan_threats(root: &Path, signatures: &HashSet<String>, ignore: &HashSet<
             if !meta.is_file() {
                 continue;
             }
-            if meta.len() > MAX_HASH_BYTES {
+            if !unlimited_resources && meta.len() > MAX_HASH_BYTES {
                 report.skipped_large += 1;
                 continue;
             }
@@ -216,10 +229,66 @@ pub fn scan_threats(root: &Path, signatures: &HashSet<String>, ignore: &HashSet<
             if ignore.contains(&path) {
                 continue;
             }
+            to_hash.push((path, meta.len()));
+        }
+    }
+
+    if unlimited_resources && to_hash.len() > 1 {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 32))
+            .unwrap_or(4)
+            .min(to_hash.len());
+        let next_idx = AtomicUsize::new(0);
+        let unreadable = AtomicU64::new(0);
+        let hits = Mutex::new(Vec::<ThreatHit>::new());
+        let to_hash_ref = &to_hash;
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next_ref = &next_idx;
+                let unread_ref = &unreadable;
+                let hits_ref = &hits;
+                s.spawn(move || {
+                    let mut local_hits = Vec::new();
+                    let mut local_unread = 0u64;
+                    loop {
+                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= to_hash_ref.len() {
+                            break;
+                        }
+                        let (ref path, size) = to_hash_ref[i];
+                        match sha256_file(path) {
+                            Ok(hash) if signatures.contains(&hash) => local_hits.push(ThreatHit {
+                                path: path.clone(),
+                                size,
+                                sha256: hash,
+                            }),
+                            Ok(_) => {}
+                            Err(_) => local_unread += 1,
+                        }
+                    }
+                    unread_ref.fetch_add(local_unread, Ordering::Relaxed);
+                    if !local_hits.is_empty() {
+                        let mut g = match hits_ref.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        g.extend(local_hits);
+                    }
+                });
+            }
+        });
+        report.unreadable += unreadable.load(Ordering::Relaxed);
+        report.hits = hits.into_inner().unwrap_or_else(|p| p.into_inner());
+    } else {
+        for (path, size) in to_hash {
             match sha256_file(&path) {
                 Ok(hash) if signatures.contains(&hash) => report.hits.push(ThreatHit {
                     path,
-                    size: meta.len(),
+                    size,
                     sha256: hash,
                 }),
                 Ok(_) => {}
@@ -227,14 +296,23 @@ pub fn scan_threats(root: &Path, signatures: &HashSet<String>, ignore: &HashSet<
             }
         }
     }
+
     report.hits.sort_by(|a, b| a.path.cmp(&b.path));
     report
 }
 
 pub fn prepare_and_scan(home: &Path, root: &Path) -> Result<ThreatReport, String> {
+    prepare_and_scan_with_options(home, root, false)
+}
+
+pub fn prepare_and_scan_with_options(
+    home: &Path,
+    root: &Path,
+    unlimited_resources: bool,
+) -> Result<ThreatReport, String> {
     let (signatures, note) = load_signatures(home)?;
     let ignore = load_ignore(home);
-    let mut report = scan_threats(root, &signatures, &ignore);
+    let mut report = scan_threats_with_options(root, &signatures, &ignore, unlimited_resources);
     report.signatures_note = note;
     Ok(report)
 }
